@@ -9,9 +9,11 @@
 #include <utility>
 
 #include <gtest/gtest.h>
-#include <raynium/graph/frame_readbacks.h>
 #include <radray/profiler.h>
+#include <radray/runtime/readback_queue.h>
+#include <radray/runtime/render_graph_pipeline.h>
 #include <radray/types.h>
+#include <raynium/graph/frame_readbacks.h>
 #include <raynium/graph/buffer_pool.h>
 #include <raynium/graph/frame_plan.h>
 #include <raynium/graph/frame_upload.h>
@@ -1347,6 +1349,350 @@ TEST(TerrainHotSlotFastPath, CrossingMaskAndContiguousArgumentsMatchReference) {
     EXPECT_EQ(wideArgs[0].IndexCount, 18u);
     EXPECT_EQ(wideArgs[1].FirstIndex, 124u);
 }
+
+TEST(TerrainResidencyCache, ClassicDisjointReorderHitsCacheWhenCameraIsStatic) {
+    WithTerrainViews([](TerrainResidency&, auto makeView, auto runFrame, rn_instance initial) {
+        auto view = makeView(1, 1, 1, 1, &initial, true);
+        radray::array meshes{view.meshes[0], view.meshes[0]};
+        meshes[1].id = 2;
+        for (auto& mesh : meshes) mesh.layer = RN_MATERIAL_TRANSLUCENT;
+        const radray::array<uint32_t, 6> quad{0, 1, 2, 2, 3, 0};
+        const radray::array indices{rn_index_update{1, quad.data(), 6, 0}, rn_index_update{2, quad.data(), 6, 0}};
+        const radray::array instances{initial, rn_instance{{10, 0, 0}, 0}, rn_instance{{20, 0, 0}, 0}};
+        const radray::array visible{
+            rn_visible_item{1, UINT32_MAX, 1, 0, 1},
+            rn_visible_item{2, UINT32_MAX, 2, 1, 1},
+            rn_visible_item{1, UINT32_MAX, 3, 2, 1},
+        };
+        view.meshes = meshes.data();
+        view.mesh_count = uint32_t(meshes.size());
+        view.indices = indices.data();
+        view.index_count = uint32_t(indices.size());
+        view.visible = visible.data();
+        view.visible_count = uint32_t(visible.size());
+        view.instances = instances.data();
+        view.instance_count = uint32_t(instances.size());
+
+        TerrainFrame frame{};
+        ASSERT_TRUE(runFrame(view, frame));
+        EXPECT_EQ(frame.Draws->Layers[Translucent].Prepared.Batches.size(), 2u);
+        EXPECT_FALSE(frame.PersistentIndirect[Translucent]);
+
+        // Subsequent frames with identical camera and versions must hit Layer 2 cache and promote the indirect buffer.
+        view.mesh_count = 0;
+        view.index_count = 0;
+        ++view.output_sequence;
+        ASSERT_TRUE(runFrame(view, frame));
+        EXPECT_FALSE(frame.PersistentIndirect[Translucent]);
+
+        ++view.output_sequence;
+        ASSERT_TRUE(runFrame(view, frame));
+        EXPECT_TRUE(frame.PersistentIndirect[Translucent]);
+        EXPECT_TRUE(frame.UploadIndirect[Translucent]);
+
+        ++view.output_sequence;
+        ASSERT_TRUE(runFrame(view, frame));
+        EXPECT_TRUE(frame.PersistentIndirect[Translucent]);
+        EXPECT_FALSE(frame.UploadIndirect[Translucent]);
+
+        // Changing the camera invalidates the reordered Layer 2 cache cleanly.
+        view.camera_block[0] = 1;
+        ++view.output_sequence;
+        ASSERT_TRUE(runFrame(view, frame));
+        EXPECT_FALSE(frame.PersistentIndirect[Translucent]);
+    });
+}
+
+TEST(TerrainResidencyCache, SinglePageTranslucentRelocatesWithoutPageSplits) {
+    std::ifstream file(RAYNIUM_SHADER_PACK_PATH, std::ios::binary | std::ios::ate);
+    ASSERT_TRUE(file.is_open());
+    const auto packSize = size_t(file.tellg());
+    file.seekg(0);
+    radray::vector<radray::byte> packBytes(packSize);
+    ASSERT_TRUE(file.read(reinterpret_cast<char*>(packBytes.data()), std::streamsize(packSize)));
+    auto fakeDevice = radray::make_shared<TerrainFakeDevice>();
+    radray::DeviceContext context{fakeDevice, &fakeDevice->Queue};
+    radray::unique_ptr<MeshPassResources> resources;
+    auto source = radray::make_shared<SrpPackSource>();
+    ASSERT_TRUE(ReadSrpShaderPack(packBytes, source->Pack));
+    SrpShaderLibrary library(context);
+    ASSERT_TRUE(library.LoadDefaults(source));
+    const auto* terrain = library.Builtin("raynium:terrain");
+    ASSERT_NE(terrain, nullptr);
+    ASSERT_TRUE(MeshPassResources::Create(context.GetDevice(), library, *terrain, resources));
+
+    const radray::array layouts{
+        radray::gpu::VertexBufferLayout{0, 28, radray::gpu::VertexStepMode::Vertex},
+        radray::gpu::VertexBufferLayout{1, 16, radray::gpu::VertexStepMode::Instance},
+    };
+    const radray::array attributes{radray::VertexInputAttribute{0, 0, "POSITION", 0, radray::gpu::VertexFormat::FLOAT32X3}};
+    auto vertices = radray::VertexBufferPool::Create(
+                        context.GetDevice(),
+                        {.VertexStride = 28, .PageVertexCapacity = 4, .AdditionalUsage = radray::gpu::BufferUse::Resource, .Layouts = layouts, .Attributes = attributes})
+                        .Unwrap();
+    auto translucentVertices = radray::VertexBufferPool::Create(
+                                   context.GetDevice(),
+                                   {
+                                       .VertexStride = 28,
+                                       .PageVertexCapacity = 4,
+                                       .AdditionalUsage = radray::gpu::BufferUse::Resource | radray::gpu::BufferUse::CopySource,
+                                       .Layouts = layouts,
+                                       .Attributes = attributes,
+                                       .MaxPageVertexCapacity = 32,
+                                   })
+                                   .Unwrap();
+    auto quadPool = radray::IndexBufferPool::Create(
+                        context.GetDevice(),
+                        {.PageIndexCapacity = 65536 * 6 / 4, .AdditionalUsage = radray::gpu::BufferUse::Resource | radray::gpu::BufferUse::CopySource})
+                        .Unwrap();
+    auto indices = radray::IndexBufferPool::Create(
+                       context.GetDevice(),
+                       {
+                           .PageIndexCapacity = 6,
+                           .AdditionalUsage = radray::gpu::BufferUse::Resource | radray::gpu::BufferUse::CopySource,
+                           .MaxPageIndexCapacity = 48,
+                       })
+                       .Unwrap();
+    TerrainResidency residency(context, std::move(vertices), std::move(translucentVertices), std::move(quadPool), std::move(indices));
+    auto scheduler = radray::FrameScheduler::Create(context, radray::make_unique<radray::test::CallbackPipeline>(), 2).Unwrap();
+
+    radray::array<radray::byte, 112> quadVertices{};
+    rn_terrain_mesh_layout meshLayout{};
+    meshLayout.group_quad_counts[6] = 1;
+    meshLayout.flags = RN_TERRAIN_LAYOUT_FINITE_BOUNDS;
+    meshLayout.maximum[0] = meshLayout.maximum[1] = meshLayout.maximum[2] = 1.0f;
+    const radray::array<uint32_t, 6> quadIdx{0, 1, 2, 2, 3, 0};
+
+    const radray::array instances{rn_instance{{0, 0, 0}, 0}, rn_instance{{16, 0, 0}, 0}, rn_instance{{32, 0, 0}, 0}};
+    rn_terrain_view_desc view{};
+    view.struct_size = sizeof(view);
+    view.epoch = 1;
+    for (int i = 0; i < 16; i += 5) view.projection[i] = view.view[i] = 1.0f;
+
+    // Frame 1: allocate mesh 1 filling the initial 4-vertex / 6-index single pages.
+    rn_mesh_update firstMesh{1, quadVertices.data(), 4, RN_MATERIAL_TRANSLUCENT, &meshLayout};
+    rn_index_update firstIdx{1, quadIdx.data(), 6, 0};
+    rn_visible_item firstVis{1, UINT32_MAX, 1, 0, 1};
+    view.output_sequence = 1;
+    view.meshes = &firstMesh;
+    view.mesh_count = 1;
+    view.indices = &firstIdx;
+    view.index_count = 1;
+    view.visible = &firstVis;
+    view.visible_count = 1;
+    view.instances = instances.data();
+    view.instance_count = 1;
+    view.visible_version = view.origins_version = view.instances_version = 1;
+
+    radray::IntrusivePtr<radray::GpuBuffer> origVBuf;
+    radray::IntrusivePtr<radray::GpuBuffer> origIBuf;
+    {
+        auto& slot = scheduler->BeginFrame();
+        residency.BeginSlotViews({&view, 1}, slot);
+        std::pmr::vector<GeometryUpload> geometry(&slot.GetMemoryResource());
+        TerrainFrame frame{};
+        ASSERT_TRUE(residency.PrepareFrame(view, *resources, {slot, geometry, residency.View(0), true}, frame));
+        EXPECT_EQ(residency.TranslucentVertexPool().GetPageCount(), 1u);
+        EXPECT_EQ(residency.TranslucentIndexPool().GetPageCount(), 1u);
+        ASSERT_EQ(geometry.size(), 1u);
+        ASSERT_EQ(geometry[0].Destinations.size(), 2u);
+        for (const auto& dest : geometry[0].Destinations) {
+            if (dest.Ranges[0].Size == 112u) origVBuf = dest.Buffer;
+            if (dest.Ranges[0].Size == 24u) origIBuf = dest.Buffer;
+        }
+        ASSERT_TRUE(origVBuf && origIBuf);
+        EXPECT_EQ(scheduler->RunFrame(), radray::FrameRunResult::Submitted);
+    }
+
+    // Frame 2: upload 2 more translucent meshes, triggering chained single-page growth (4 -> 8 -> 16 verts, 6 -> 12 -> 24 indices).
+    const radray::array moreMeshes{
+        rn_mesh_update{2, quadVertices.data(), 4, RN_MATERIAL_TRANSLUCENT, &meshLayout},
+        rn_mesh_update{3, quadVertices.data(), 4, RN_MATERIAL_TRANSLUCENT, &meshLayout},
+    };
+    const radray::array moreIdxs{
+        rn_index_update{2, quadIdx.data(), 6, 0},
+        rn_index_update{3, quadIdx.data(), 6, 0},
+    };
+    const radray::array allVis{
+        rn_visible_item{1, UINT32_MAX, 1, 0, 1},
+        rn_visible_item{2, UINT32_MAX, 2, 1, 1},
+        rn_visible_item{3, UINT32_MAX, 3, 2, 1},
+    };
+    view.output_sequence = 2;
+    view.meshes = moreMeshes.data();
+    view.mesh_count = uint32_t(moreMeshes.size());
+    view.indices = moreIdxs.data();
+    view.index_count = uint32_t(moreIdxs.size());
+    view.visible = allVis.data();
+    view.visible_count = uint32_t(allVis.size());
+    view.instance_count = uint32_t(instances.size());
+    view.visible_version = view.origins_version = view.instances_version = 2;
+    {
+        auto& slot = scheduler->BeginFrame();
+        residency.BeginSlotViews({&view, 1}, slot);
+        std::pmr::vector<GeometryUpload> geometry(&slot.GetMemoryResource());
+        TerrainFrame frame{};
+        ASSERT_TRUE(residency.PrepareFrame(view, *resources, {slot, geometry, residency.View(0), true}, frame));
+        EXPECT_EQ(residency.TranslucentVertexPool().GetPageCount(), 1u);
+        EXPECT_EQ(residency.TranslucentIndexPool().GetPageCount(), 1u);
+        EXPECT_EQ(frame.Draws->Layers[Translucent].Prepared.Batches.size(), 1u);
+        EXPECT_EQ(frame.Draws->Layers[Translucent].Prepared.IndexedArguments.size(), 3u);
+
+        // Expect the two relocation copies before the packed upload, copying from original buffers and writing to the final grown buffers.
+        ASSERT_GE(geometry.size(), 3u);
+        EXPECT_EQ(geometry[0].CopySource, origVBuf);
+        EXPECT_EQ(geometry[0].CopyBytes, 112u);
+        EXPECT_EQ(geometry[1].CopySource, origIBuf);
+        EXPECT_EQ(geometry[1].CopyBytes, 24u);
+        const auto finalVBuf = geometry[0].Target;
+        const auto finalIBuf = geometry[1].Target;
+        ASSERT_TRUE(finalVBuf && finalIBuf);
+        EXPECT_NE(finalVBuf, origVBuf);
+        EXPECT_NE(finalIBuf, origIBuf);
+        for (size_t i = 2; i < geometry.size(); ++i) {
+            EXPECT_FALSE(geometry[i].CopySource);
+            if (!geometry[i].Destinations.empty()) {
+                for (const auto& dest : geometry[i].Destinations) {
+                    EXPECT_TRUE(dest.Buffer == finalVBuf || dest.Buffer == finalIBuf);
+                }
+            } else {
+                EXPECT_TRUE(geometry[i].Target == finalVBuf || geometry[i].Target == finalIBuf);
+            }
+        }
+        EXPECT_EQ(scheduler->RunFrame(), radray::FrameRunResult::Submitted);
+    }
+}
+
+class GeometryRelocationGpuTest : public testing::TestWithParam<radray::gpu::GpuBackend> {};
+
+TEST_P(GeometryRelocationGpuTest, SinglePageGrowHoleWriteAndShrinkPreserveBytes) {
+    auto env = radray::Environment::Create(GetParam(), true).Release();
+    ASSERT_TRUE(env);
+    auto device = radray::DeviceContext::Create(*env).Release();
+    ASSERT_TRUE(device);
+
+    const radray::array layouts{radray::gpu::VertexBufferLayout{0, 16, radray::gpu::VertexStepMode::Vertex}};
+    const radray::array attributes{radray::VertexInputAttribute{0, 0, "POSITION", 0, radray::gpu::VertexFormat::FLOAT32X4}};
+    auto pool = radray::VertexBufferPool::Create(
+                    device->GetDevice(),
+                    {
+                        .VertexStride = 16,
+                        .PageVertexCapacity = 8,
+                        .AdditionalUsage = radray::gpu::BufferUse::Resource | radray::gpu::BufferUse::CopySource,
+                        .Layouts = layouts,
+                        .Attributes = attributes,
+                        .MaxPageVertexCapacity = 32,
+                    })
+                    .Unwrap();
+
+    class RelocPipeline final : public radray::RenderGraphFramePipeline {
+    public:
+        explicit RelocPipeline(radray::DeviceContext& dev)
+            : RenderGraphFramePipeline(dev, 1), Readbacks(dev.GetDevice()) {}
+        radray::AsyncReadbackQueue Readbacks;
+        radray::vector<GeometryUpload> Uploads;
+        radray::IntrusivePtr<radray::GpuBuffer> ReadbackTarget;
+        uint64_t ReadbackBytes{};
+        uint64_t ReadbackId{};
+
+    private:
+        void Wait(radray::FrameSlot& slot) noexcept override { slot.GetQueue().Wait(); }
+        void ExtractFrameData(radray::FrameSlot&) noexcept override {}
+        void SetupGraph(radray::RDGBuilder& graph, radray::FrameSlot&) noexcept override {
+            for (auto& upload : Uploads) ImportGeometryUpload(upload, graph);
+            Uploads.clear();
+            if (ReadbackTarget && ReadbackBytes) {
+                const auto handle = graph.ImportPersistentOwned(ReadbackTarget);
+                EXPECT_TRUE(Readbacks.EnqueueBuffer(graph, ReadbackId, handle, 0, ReadbackBytes));
+            }
+        }
+    };
+
+    auto owner = radray::make_unique<RelocPipeline>(*device);
+    auto& pipeline = *owner;
+    auto scheduler = radray::FrameScheduler::Create(*device, std::move(owner), 1).Release();
+    ASSERT_TRUE(scheduler);
+
+    radray::array<radray::byte, 64> fillA{}, fillB{}, fillC{}, fillD{};
+    fillA.fill(radray::byte{0xAA});
+    fillB.fill(radray::byte{0xBB});
+    fillC.fill(radray::byte{0xCC});
+    fillD.fill(radray::byte{0xDD});
+
+    // Frame 1: fill the 128-byte initial page with A [0..64) and B [64..128).
+    std::optional<radray::GeometryBufferRelocation> reloc;
+    auto allocA = pool->AllocateOrGrowSinglePage(4, reloc).value();
+    auto allocB = pool->AllocateOrGrowSinglePage(4, reloc).value();
+    ASSERT_FALSE(reloc.has_value());
+    ASSERT_EQ(allocA.GetByteOffset(), 0u);
+    ASSERT_EQ(allocB.GetByteOffset(), 64u);
+    pipeline.Uploads.push_back({allocA.GetGpuBuffer(), 0, radray::RDGUploadSource::BorrowedBytes(fillA)});
+    pipeline.Uploads.push_back({allocB.GetGpuBuffer(), 64, radray::RDGUploadSource::BorrowedBytes(fillB)});
+    ASSERT_EQ(scheduler->RunFrame(), radray::FrameRunResult::Submitted);
+    scheduler->WaitIdle();
+
+    // Frame 2: free A (creating a hole at [0..64)), allocate C into the hole, then allocate D triggering 128 -> 256 relocation.
+    allocA = {};
+    auto allocC = pool->AllocateOrGrowSinglePage(4, reloc).value();
+    ASSERT_FALSE(reloc.has_value());
+    ASSERT_EQ(allocC.GetByteOffset(), 0u);
+    auto allocD = pool->AllocateOrGrowSinglePage(4, reloc).value();
+    ASSERT_TRUE(reloc.has_value());
+    ASSERT_EQ(reloc->CopyBytes, 128u);
+    ASSERT_EQ(allocD.GetByteOffset(), 128u);
+    EXPECT_EQ(pool->GetPageCount(), 1u);
+
+    const auto grownBuf = reloc->Destination;
+    {
+        auto& slot = scheduler->BeginFrame();
+        slot.Emplace<radray::IntrusivePtr<radray::GpuBuffer>>(reloc->Source);
+    }
+    pipeline.Uploads.push_back({.Target = grownBuf, .CopySource = reloc->Source, .CopyBytes = reloc->CopyBytes});
+    pipeline.Uploads.push_back({grownBuf, 0, radray::RDGUploadSource::BorrowedBytes(fillC)});
+    pipeline.Uploads.push_back({grownBuf, 128, radray::RDGUploadSource::BorrowedBytes(fillD)});
+    pipeline.ReadbackTarget = grownBuf;
+    pipeline.ReadbackBytes = 192;
+    pipeline.ReadbackId = 1;
+    ASSERT_EQ(scheduler->RunFrame(), radray::FrameRunResult::Submitted);
+    pipeline.Readbacks.MarkSubmitted(1);
+    scheduler->WaitIdle();
+
+    radray::array<radray::byte, 192> grownReadback{};
+    radray::ReadbackResultInfo info{};
+    ASSERT_EQ(pipeline.Readbacks.Poll(1, 1, info, grownReadback.data(), grownReadback.size()), radray::ReadbackStatus::Ready);
+    EXPECT_EQ(std::memcmp(grownReadback.data() + 0, fillC.data(), 64), 0);
+    EXPECT_EQ(std::memcmp(grownReadback.data() + 64, fillB.data(), 64), 0);
+    EXPECT_EQ(std::memcmp(grownReadback.data() + 128, fillD.data(), 64), 0);
+
+    // Frame 3: free B and D so live extent is 64 <= 256/4, then shrink back to 128 bytes and verify C survives.
+    allocB = {};
+    allocD = {};
+    reloc.reset();
+    ASSERT_TRUE(pool->TryShrinkSinglePage(reloc));
+    ASSERT_TRUE(reloc.has_value());
+    ASSERT_EQ(reloc->CopyBytes, 64u);
+    const auto shrunkBuf = reloc->Destination;
+    {
+        auto& slot = scheduler->BeginFrame();
+        slot.Emplace<radray::IntrusivePtr<radray::GpuBuffer>>(reloc->Source);
+    }
+    pipeline.Uploads.push_back({.Target = shrunkBuf, .CopySource = reloc->Source, .CopyBytes = reloc->CopyBytes});
+    pipeline.ReadbackTarget = shrunkBuf;
+    pipeline.ReadbackBytes = 64;
+    pipeline.ReadbackId = 2;
+    ASSERT_EQ(scheduler->RunFrame(), radray::FrameRunResult::Submitted);
+    pipeline.Readbacks.MarkSubmitted(2);
+    scheduler->WaitIdle();
+
+    radray::array<radray::byte, 64> shrunkReadback{};
+    ASSERT_EQ(pipeline.Readbacks.Poll(2, 2, info, shrunkReadback.data(), shrunkReadback.size()), radray::ReadbackStatus::Ready);
+    EXPECT_EQ(std::memcmp(shrunkReadback.data(), fillC.data(), 64), 0);
+}
+
+#ifdef RADRAY_ENABLE_D3D12
+INSTANTIATE_TEST_SUITE_P(Windows, GeometryRelocationGpuTest, testing::Values(radray::gpu::GpuBackend::D3D12));
+#endif
+INSTANTIATE_TEST_SUITE_P(Vulkan, GeometryRelocationGpuTest, testing::Values(radray::gpu::GpuBackend::Vulkan));
 }  // namespace
 }  // namespace raynium
 

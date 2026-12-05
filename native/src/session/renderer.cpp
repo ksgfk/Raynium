@@ -95,15 +95,15 @@ bool Renderer::Create(
                             .Layouts = layouts,
                             .Attributes = attributes,
                             .DebugNamePrefix = "TerrainVertices",
-                            .MaxPageVertexCapacity = capacity(512, 28),
+                            .MaxPageVertexCapacity = capacity(128, 28),
                         })
                         .Release();
     auto translucentVertices = radray::VertexBufferPool::Create(
                                    device.GetDevice(),
                                    {
                                        .VertexStride = 28,
-                                       .PageVertexCapacity = capacity(32, 28),
-                                       .AdditionalUsage = radray::gpu::BufferUse::Resource,
+                                       .PageVertexCapacity = capacity(16, 28),
+                                       .AdditionalUsage = radray::gpu::BufferUse::Resource | radray::gpu::BufferUse::CopySource,
                                        .Layouts = layouts,
                                        .Attributes = attributes,
                                        .DebugNamePrefix = "TranslucentVertices",
@@ -112,11 +112,21 @@ bool Renderer::Create(
                                    .Release();
     auto quadPool = radray::IndexBufferPool::Create(
                         device.GetDevice(),
-                        {.PageIndexCapacity = capacity(4, 4), .AdditionalUsage = radray::gpu::BufferUse::Resource, .DebugNamePrefix = "QuadIndices", .MaxPageIndexCapacity = capacity(16, 4)})
+                        {
+                            .PageIndexCapacity = capacity(2, 4),
+                            .AdditionalUsage = radray::gpu::BufferUse::Resource | radray::gpu::BufferUse::CopySource,
+                            .DebugNamePrefix = "QuadIndices",
+                            .MaxPageIndexCapacity = capacity(16, 4),
+                        })
                         .Release();
     auto indices = radray::IndexBufferPool::Create(
                        device.GetDevice(),
-                       {.PageIndexCapacity = capacity(16, 4), .AdditionalUsage = radray::gpu::BufferUse::Resource, .DebugNamePrefix = "TranslucentIndices", .MaxPageIndexCapacity = capacity(128, 4)})
+                       {
+                           .PageIndexCapacity = capacity(8, 4),
+                           .AdditionalUsage = radray::gpu::BufferUse::Resource | radray::gpu::BufferUse::CopySource,
+                           .DebugNamePrefix = "TranslucentIndices",
+                           .MaxPageIndexCapacity = capacity(128, 4),
+                       })
                        .Release();
     if (!vertices || !translucentVertices || !quadPool || !indices) return false;
     radray::unique_ptr<StaticGeometryRegistry> staticGeometry;

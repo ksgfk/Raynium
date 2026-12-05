@@ -42,12 +42,13 @@ MeshPassResources& ModularFramePipeline::Resources() noexcept {
 }
 
 TapeCompiler& ModularFramePipeline::BeginTape(radray::FrameSlot& slot) {
-    auto& tape = _slots[slot.GetIndex()].Tape;
-    if (!tape)
-        tape = radray::make_unique<TapeCompiler>(slot);
-    else
-        tape->Reset();
-    return *tape;
+    auto& resources = _slots[slot.GetIndex()];
+    if (!resources.Tape)
+        resources.Tape = radray::make_unique<TapeCompiler>(slot);
+    else if (resources.TapeDirty)
+        resources.Tape->Reset();
+    resources.TapeDirty = true;
+    return *resources.Tape;
 }
 
 void ModularFramePipeline::SetTape(BatchEnvelope& input, FrameTapePlan& tape, radray::SurfaceFrame& surface, const std::function<void()>& consumed) noexcept {
@@ -207,7 +208,11 @@ void ModularFramePipeline::RecordTelemetry(rn_batch_telemetry report) {
 }
 
 void ModularFramePipeline::OnFrameSlotRetired(radray::FrameSlot& slot, const radray::RDGGpuTimingSnapshot& snapshot) noexcept {
-    if (auto& tape = _slots[slot.GetIndex()].Tape) tape->Reset();
+    auto& resources = _slots[slot.GetIndex()];
+    if (resources.Tape && resources.TapeDirty) {
+        resources.Tape->Reset();
+        resources.TapeDirty = false;
+    }
     for (auto& item : _inFlightTelemetry) {
         if (item.Report.sequence != snapshot.UserSequence) continue;
         if (snapshot.Status == radray::RDGGpuTimingStatus::Valid) {

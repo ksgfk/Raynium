@@ -128,11 +128,14 @@ struct GeometryCopyDestination {
 };
 
 struct GeometryUpload {
-    radray::IntrusivePtr<radray::GpuBuffer> Target;
+    radray::IntrusivePtr<radray::GpuBuffer> Target{};
     uint64_t Offset{};
-    radray::RDGUploadSource Source;
+    radray::RDGUploadSource Source{};
     // When present, the packed source fills each destination's ranges in order.
     std::span<const GeometryCopyDestination> Destinations{};
+    // When present, copies CopyBytes from CopySource[0..CopyBytes) to Target[0..CopyBytes) on GPU.
+    radray::IntrusivePtr<radray::GpuBuffer> CopySource{};
+    uint64_t CopyBytes{};
 };
 
 void ImportGeometryUpload(GeometryUpload& upload, radray::RDGBuilder& graph);
@@ -192,6 +195,11 @@ public:
         TerrainEyeCrossingCache Crossing;
         size_t VisibleCount{};
         bool Valid{};
+        bool ClassicReordered{};
+        radray::array<int32_t, 3> ClassicCameraBlock{};
+        radray::array<float, 3> ClassicCameraFraction{};
+        radray::array<float, 16> ClassicView{};
+        radray::array<float, 16> ClassicProjection{};
     };
 
     TerrainViewDrawData Draws;
@@ -346,6 +354,8 @@ private:
     radray::unordered_map<uint32_t, size_t> _oitPageLookup;
     radray::vector<FastClassicTranslucentItem> _fastClassicTranslucent;
     radray::vector<ProjectedTerrainBounds> _classicBounds;
+    radray::vector<uint8_t> _classicBoundsState;
     radray::vector<uint32_t> _fastBatchRepSlots;
+    uint32_t _quietShrinkFrames{};
 };
 }  // namespace raynium
